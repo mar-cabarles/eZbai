@@ -1,0 +1,952 @@
+/*******************************************************
+- COMMUNITY MARKET HUB
+- GOOGLE APPS SCRIPT - GENERAL BACKEND
+ *******************************************************/
+
+/* =====================================================
+1. CONFIGURATION
+===================================================== */
+const CONFIG = {
+  // Verify this matches the Spreadsheet ID in your browser URL
+  SPREADSHEET_ID: '1HBGhTZow0X9EjhUeQi4Ay6Iv_91L_DjQ6ihvgsPkeM4',
+  SHEETS: {
+    WATER: 'Water Data',
+    CONSUMER: 'Consumer Data',
+    CONSUMER_ITEMS: 'Consumable Items',
+    INQUIRY: 'Inquiry',
+    RIDES: 'Rides',
+    SORTING_ADDRESS: 'sorting address',
+    SABAY_BAYAD: 'Water Bill'
+  },
+  PAGES: {
+    INDEX: 'index',
+    WATER_FORM: 'waterForm',
+    CONSUMER_FORM: 'consumerForm',
+    WATER_TABLE: 'waterTable',
+    CONSUMER_TABLE: 'consumerTable',
+    INQUIRY: 'Inquiry',
+    RIDES: 'Rides',
+    RIDES_TABLE: 'RidesTable',
+    WATER_CHART: 'waterChart',
+    SABAY_BAYAD: 'sabayPay'
+  },
+  TELEGRAM: {
+    WATER_BOT_TOKEN: '8692330388:AAH4wncqQ0ursWAyPVQGDBPpju_GzTtkDBQ',
+    SABAY_BAYAD_BOT_TOKEN: '9110078666:AAGSHd4PAb3aJrY2ptGLWRB7lrB0s_xujCA',
+    CONSUMER_BOT_TOKEN: '8882179087:AAFGjVo7XPlshbcdfVN7_-2zVq_IjrRNEyA',
+    RIDES_BOT_TOKEN: '8971953563:AAFTW_PgHScRmFXavydq-EP0B_F0AkAAWyY',
+    INQUIRY_BOT_TOKEN: '8953439669:AAHrbs1bD_LhmSi7vgt-4Y9JVzVLLxOTB8k',
+    CHAT_ID: '8992653248'
+  }
+};
+
+/* =====================================================
+   DIAGNOSTIC TEST (SELECT THIS AT TOP OF APPS SCRIPT -> RUN)
+===================================================== */
+function testSaveConsumerOrder() {
+  const ss = getSpreadsheet();
+  Logger.log('1. Connected Spreadsheet Name: ' + ss.getName());
+  Logger.log('2. Spreadsheet URL: ' + ss.getUrl());
+  Logger.log('3. Available Tabs: ' + ss.getSheets().map(s => `"${s.getName()}"`).join(', '));
+
+  const targetSheet = getSheet(CONFIG.SHEETS.CONSUMER);
+  Logger.log('4. Target Tab Matched: "' + targetSheet.getName() + '" (LastRow before: ' + targetSheet.getLastRow() + ')');
+
+  const sampleOrder = {
+    contactInfo: 'TEST-DIAGNOSTIC',
+    address: 'Ph 1, Blk 1, Lot 1',
+    items: [
+      { item: 'Drinking Water Refill Station', variant: 'Water Refill', qty: 1, price: 30, subtotal: 30 }
+    ],
+    paymentType: 'Cash',
+    paymentGiven: 30,
+    change: 0,
+    gcashReference: '',
+    deliveryTime: 'Test run from Apps Script editor',
+    status: 'for delivery-pending'
+  };
+
+  const result = saveConsumerOrder(sampleOrder);
+  Logger.log('5. saveConsumerOrder Result: ' + JSON.stringify(result));
+  Logger.log('6. LastRow after save: ' + targetSheet.getLastRow());
+  return result;
+}
+
+/* =====================================================
+2. WEB APP ROUTING (GET & POST)
+===================================================== */
+function doGet(e) {
+  const requestedPageParam = e?.parameter?.page?.trim().toLowerCase() || CONFIG.PAGES.INDEX.toLowerCase();
+  const pageKey = Object.keys(CONFIG.PAGES).find(key => CONFIG.PAGES[key].toLowerCase() === requestedPageParam);
+  const page = pageKey ? CONFIG.PAGES[pageKey] : CONFIG.PAGES.INDEX;
+
+  const template = HtmlService.createTemplateFromFile(page);
+  template.APP_URL = ScriptApp.getService().getUrl().trim();
+
+  return template.evaluate()
+    .setTitle('Community Market Hub')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL)
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover');
+}
+
+function doPost(e) {
+  try {
+    if (!e || !e.parameter) {
+      throw new Error("No form parameters received.");
+    }
+
+    const params = e.parameter;
+
+    // 1. RIDES FORM HANDLING
+    if (params.Destination || params.Phase) {
+      const sheet = getSheet(CONFIG.SHEETS.RIDES);
+
+      const date = params['Date'] || new Date();
+      const status = params['Status'] || 'Pending';
+      const driver = params['Driver'] || '+driver';
+      const contact = params['Contact / Messenger'] || '';
+      const phase = params['Phase'] || '';
+      const block = params['Block'] || '';
+      const lot = params['Lot'] || '';
+      const destination = params['Destination'] || '';
+      const passengers = params['# of Passenger'] || '';
+      const pickupTime = params['Pickup Time'] || '';
+      const cargoNotes = params['Cargo Notes'] || '';
+
+      appendToNextEmptyRow_(sheet, [
+        date, status, driver, contact, phase,
+        block, lot, destination, passengers,
+        pickupTime, cargoNotes
+      ]);
+
+      return ContentService.createTextOutput(
+        JSON.stringify({
+          success: true,
+          message: "Ride requested successfully."
+        })
+      ).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    // 2. INQUIRY FORM HANDLING
+    const sheet = getSheet(CONFIG.SHEETS.INQUIRY);
+    const name = String(params.Name || params.name || '').trim();
+    const contact = String(params.Email || params.email || '').trim();
+    const type = String(params['Inquiry Type'] || params.inquiryType || '').trim();
+    const message = String(params.Message || params.message || '').trim();
+
+    if (!contact || !type) {
+      throw new Error("Please provide your contact information and inquiry type.");
+    }
+
+    appendToNextEmptyRow_(sheet, [
+      new Date(),
+      name,
+      contact,
+      type,
+      message
+    ]);
+
+    const telegramMsg =
+      "💬 NEW CUSTOMER INQUIRY\n\n" +
+      "👤 Name: " + (name || "Not provided") + "\n" +
+      "📱 Contact: " + contact + "\n" +
+      "📌 Type: " + type + "\n\n" +
+      "📝 Message:\n" + (message || "No message provided");
+
+    sendTelegramMessage(
+      CONFIG.TELEGRAM.INQUIRY_BOT_TOKEN,
+      CONFIG.TELEGRAM.CHAT_ID,
+      telegramMsg
+    );
+
+    return ContentService.createTextOutput(
+      JSON.stringify(success(null, "Inquiry submitted successfully."))
+    ).setMimeType(ContentService.MimeType.JSON);
+
+  } catch (error) {
+    console.error("doPost Error:", error);
+    return ContentService.createTextOutput(
+      JSON.stringify({
+        success: false,
+        message: error.message || String(error)
+      })
+    ).setMimeType(ContentService.MimeType.JSON);
+  }
+}
+
+/* =====================================================
+3. GLOBAL HELPERS & UTILITIES (SINGLE DEFINITION)
+===================================================== */
+function getSpreadsheet() {
+  return SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID);
+}
+
+function getSheet(sheetName) {
+  const ss = getSpreadsheet();
+  const target = String(sheetName || '').trim().toLowerCase();
+  const sheets = ss.getSheets();
+  let sheet = sheets.find(s => s.getName().trim().toLowerCase() === target);
+  if (!sheet) {
+    sheet = ss.insertSheet(sheetName);
+  }
+  return sheet;
+}
+
+// Writes to the exact next empty row based on Column A & B (ignores empty checkboxes/formatting below)
+function appendToNextEmptyRow_(sheet, rowValues) {
+  const lastRow = Math.max(sheet.getLastRow(), 1);
+  const colValues = sheet.getRange(1, 1, lastRow, 2).getValues();
+  let targetRow = 1;
+  for (let i = colValues.length - 1; i >= 0; i--) {
+    if (String(colValues[i][0] || '').trim() !== '' || String(colValues[i][1] || '').trim() !== '') {
+      targetRow = i + 2;
+      break;
+    }
+  }
+  sheet.getRange(targetRow, 1, 1, rowValues.length).setValues([rowValues]);
+  SpreadsheetApp.flush();
+  return targetRow;
+}
+
+function success(data, message = '') {
+  return {
+    success: true,
+    status: 'success',
+    message: message,
+    data: data || null
+  };
+}
+
+function failure(error) {
+  console.error(error);
+  return {
+    success: false,
+    status: 'error',
+    message: error?.message || String(error),
+    data: null
+  };
+}
+
+function formatDateToString(val, timeZone = Session.getScriptTimeZone()) {
+  if (!val) return "";
+  const dateObj = (val instanceof Date) ? val : new Date(val);
+  if (!isNaN(dateObj.getTime())) return Utilities.formatDate(dateObj, timeZone, "yyyy-MM-dd");
+  return String(val).trim().substring(0, 10);
+}
+
+function normalizeAddress(address) {
+  const text = String(address || '').trim();
+  const normalizedMatch = text.match(/^\s*(\d+)\s*[.-]\s*(\d+)\s*[.-]\s*(\d+)\s*$/);
+  if (normalizedMatch) return `${normalizedMatch[1]}.${normalizedMatch[2]}.${normalizedMatch[3]}`;
+
+  const phaseMatch = text.match(/\bph(?:ase)?\.?\s*(\d+)/i);
+  const blockMatch = text.match(/\b(?:blk|block)\.?\s*(\d+)/i);
+  const lotMatch = text.match(/\blot\.?\s*(\d+)/i);
+
+  if (!phaseMatch || !blockMatch || !lotMatch) return '';
+  return `${phaseMatch[1]}.${blockMatch[1]}.${lotMatch[1]}`;
+}
+
+function findAddressUniqueId(normalizedAddress) {
+  const targetAddress = normalizeAddress(normalizedAddress);
+  if (!targetAddress) return '';
+
+  const sortingSheet = getSheet(CONFIG.SHEETS.SORTING_ADDRESS);
+  if (sortingSheet.getLastRow() < 2) return '';
+
+  const rows = sortingSheet.getRange(2, 1, sortingSheet.getLastRow() - 1, 6).getDisplayValues();
+  for (let row of rows) {
+    if (normalizeAddress(row[5]) === targetAddress && row[0] !== '') return row[0];
+  }
+  return '';
+}
+
+function sendTelegramMessage(botToken, chatId, text, useMarkdown = false) {
+  const url = `https://api.telegram.org/bot${botToken}/sendMessage`;
+  const payload = {
+    chat_id: chatId,
+    text: text
+  };
+  if (useMarkdown) {
+    payload.parse_mode = 'Markdown';
+  }
+
+  const response = UrlFetchApp.fetch(url, {
+    method: 'post',
+    payload: payload,
+    muteHttpExceptions: true
+  });
+
+  const result = JSON.parse(response.getContentText());
+  if (!result.ok) {
+    console.error("Telegram Error: " + response.getContentText());
+  }
+  return result;
+}
+
+/* =====================================================
+4. WATER HUB OPERATIONS
+===================================================== */
+function getWaterData() {
+  const sheet = getSheet(CONFIG.SHEETS.WATER);
+  const rawData = sheet.getDataRange().getValues();
+  const displayData = sheet.getDataRange().getDisplayValues();
+  if (rawData.length <= 1) return [];
+
+  return displayData.slice(1).map((displayRow, index) => {
+    let safeTimestamp = rawData[index + 1][0];
+    if (safeTimestamp instanceof Date) safeTimestamp = safeTimestamp.toISOString();
+
+    return {
+      rowId: index + 2, timestamp: safeTimestamp, customer: displayRow[1], address: displayRow[2],
+      refill: displayRow[3], bottle: displayRow[4], amount: displayRow[5], paymentType: displayRow[6],
+      paymentGiven: displayRow[7], change: displayRow[8], gcashRef: displayRow[9], instructions: displayRow[10],
+      bottleCondition: displayRow[11], status: displayRow[12], uniqueId: displayRow[14]
+    };
+  });
+}
+
+function filterWaterData(filterDate, filterAddress) {
+  const sheet = getSheet(CONFIG.SHEETS.WATER);
+  const data = sheet.getDataRange().getValues();
+  if (data.length <= 1) return data;
+
+  const timeZone = sheet.getParent().getSpreadsheetTimeZone();
+  const targetDateStr = filterDate ? formatDateToString(filterDate, timeZone) : formatDateToString(new Date(), timeZone);
+  const search = String(filterAddress || '').trim().toLowerCase();
+
+  let results = data.slice(1).filter(row => {
+    const isDateMatch = formatDateToString(row[0], timeZone) === targetDateStr;
+    const isAddressMatch = !search || String(row[2] || '').trim().toLowerCase().includes(search);
+    return isDateMatch && isAddressMatch;
+  });
+
+  results.sort((a, b) => {
+    const numA = Number(a[14]);
+    const numB = Number(b[14]);
+    const validA = a[14] !== "" && !isNaN(numA);
+    const validB = b[14] !== "" && !isNaN(numB);
+
+    if (validA && validB) return numA - numB;
+    if (validA) return -1;
+    if (validB) return 1;
+    return String(a[14] || "").localeCompare(String(b[14] || ""));
+  });
+
+  return [data[0], ...results];
+}
+
+function getTodaySortedDeliveries() {
+  return filterWaterData(new Date(), null);
+}
+
+function saveWaterOrder(orderData) {
+  try {
+    if (!orderData) throw new Error('No order data received.');
+
+    const sheet = getSheet(CONFIG.SHEETS.WATER);
+    const normalizedAddress = normalizeAddress(orderData.address);
+    const uniqueId = findAddressUniqueId(normalizedAddress);
+
+    const amountDue = Number(orderData.amountDue) || 0;
+    const amountGiven = Number(orderData.amountGiven) || 0;
+    const change = Number(orderData.change) || 0;
+
+    const row = [
+      new Date(),
+      orderData.contactInfo || '',
+      orderData.address || '',
+      Number(orderData.refillQty) || 0,
+      Number(orderData.bottleQty) || 0,
+      amountDue,
+      orderData.paymentType || '',
+      amountGiven,
+      change,
+      orderData.gcashReference || '',
+      orderData.deliveryInstructions || '',
+      orderData.bottleCondition || '',
+      orderData.status || 'for collection',
+      normalizedAddress,
+      uniqueId
+    ];
+
+    const writtenRow = appendToNextEmptyRow_(sheet, row);
+    const instructionsText = String(orderData.deliveryInstructions || '').trim() || 'None';
+
+    // Also save water-only order into "Consumer Data" sheet
+    const consumerSheet = getSheet(CONFIG.SHEETS.CONSUMER);
+    const refillQty = Number(orderData.refillQty) || 0;
+    const bottleQty = Number(orderData.bottleQty) || 0;
+    const totalQty = refillQty + bottleQty;
+    const waterParts = [];
+    if (refillQty > 0) waterParts.push(`Water Refill (${refillQty})`);
+    if (bottleQty > 0) waterParts.push(`New Bottle with Water (${bottleQty})`);
+
+    const consumerRow = [
+      new Date(),
+      orderData.contactInfo || '',
+      orderData.address || '',
+      totalQty,
+      waterParts.join(', ') || 'Water Order',
+      amountDue,
+      orderData.paymentType || 'Cash',
+      amountGiven,
+      change,
+      orderData.gcashReference || '',
+      String(orderData.deliveryInstructions || '').trim() || 'Anytime / Regular dispatch',
+      'for delivery-pending'
+    ];
+    appendToNextEmptyRow_(consumerSheet, consumerRow);
+
+    // Telegram notification
+    const msg =
+      `🚨 NEW WATER ORDER\n\n` +
+      `👤 Name: ${orderData.contactInfo || 'Not provided'}\n` +
+      `📍 Address: ${orderData.address || 'Not provided'}\n` +
+      `💧 Refill: ${Number(orderData.refillQty) || 0}\n` +
+      `🍶 New Bottle: ${Number(orderData.bottleQty) || 0}\n\n` +
+      `💰 AMOUNT DUE: ₱${amountDue.toFixed(2)}\n` +
+      `💵 AMOUNT GIVEN: ₱${amountGiven.toFixed(2)}\n` +
+      `🪙 CHANGE: ₱${change.toFixed(2)}\n` +
+      `📝 Instructions: ${instructionsText}`;
+
+    sendTelegramMessage(
+      CONFIG.TELEGRAM.SABAY_BAYAD_BOT_TOKEN,
+      CONFIG.TELEGRAM.CHAT_ID,
+      msg
+    );
+
+    return success(
+      { rowId: writtenRow, normalizedAddress, uniqueId },
+      'Water order saved.'
+    );
+  } catch (error) {
+    return failure(error);
+  }
+}
+
+function updateWaterStatus(rowId, newStatus) {
+  const allowedStatuses = ['for collection', 'for delivery - pending', 'for delivery - paid', 'delivered - pending', 'delivered - paid', 'cancelled'];
+  const status = String(newStatus || '').trim().toLowerCase();
+  const sheetRow = Number(rowId);
+
+  if (!Number.isInteger(sheetRow) || sheetRow < 2) throw new Error('Invalid row number.');
+  if (!allowedStatuses.includes(status)) throw new Error(`Invalid status: ${status}`);
+
+  const sheet = getSheet(CONFIG.SHEETS.WATER);
+  if (sheetRow > sheet.getLastRow()) throw new Error('Order no longer exists.');
+
+  sheet.getRange(sheetRow, 13).setValue(status);
+  return success({ rowId: sheetRow, status });
+}
+
+/* =====================================================
+5. CONSUMER HUB OPERATIONS
+===================================================== */
+function getConsumableItems() {
+  const sheet = getSheet(CONFIG.SHEETS.CONSUMER_ITEMS);
+  const data = sheet.getDataRange().getValues();
+
+  if (data.length < 2) return [];
+
+  const headers = data[0].map(h => String(h).trim().toLowerCase());
+  const itemIndex = headers.indexOf('item');
+  const sizeIndex = headers.indexOf('size');
+  const amountIndex = headers.indexOf('amount');
+
+  if (itemIndex === -1 || sizeIndex === -1 || amountIndex === -1) {
+    throw new Error('Consumable Items sheet must contain "Item", "size", and "amount" columns.');
+  }
+
+  return data.slice(1)
+    .filter(row => String(row[itemIndex] || '').trim() !== '')
+    .map(row => ({
+      item: String(row[itemIndex]).trim(),
+      size: String(row[sizeIndex] || '').trim(),
+      amount: Number(String(row[amountIndex] ?? '').replace(/[₱,\s]/g, '')) || 0
+    }));
+}
+
+function saveConsumerOrder(orderData) {
+  try {
+    if (!orderData) throw new Error('No order data received.');
+
+    const sheet = getSheet(CONFIG.SHEETS.CONSUMER);
+
+    let totalQty = 0;
+    let totalAmount = 0;
+    let itemNameList = [];
+    let itemsDescription = '';
+
+    const items = orderData.items || [];
+
+    items.forEach(item => {
+      const qty = Number(item.qty) || 0;
+      const subtotal = Number(item.subtotal) || (qty * (Number(item.price) || 0));
+      const name = String(item.item || item.name || 'Item').trim();
+      const variant = String(item.variant || '').trim();
+
+      const displayLabel = (variant && variant.toLowerCase() !== 'standard')
+        ? (variant.toLowerCase().includes('egg') || variant.toLowerCase().includes('water') || variant.toLowerCase().includes('bottle')
+            ? variant
+            : `${name} - ${variant}`)
+        : name;
+
+      totalQty += qty;
+      totalAmount += subtotal;
+      itemNameList.push(`${displayLabel} (${qty})`);
+
+      itemsDescription += `• ${displayLabel} x ${qty} - ₱${subtotal.toFixed(2)}\n`;
+    });
+
+    const paymentGiven = Number(orderData.paymentGiven || orderData.cashOnHand) || 0;
+    let change = Number(orderData.change) || 0;
+    if (change === 0 && paymentGiven > totalAmount) {
+      change = paymentGiven - totalAmount;
+    }
+
+    const deliveryTimeLabel = String(orderData.deliveryTime || '').trim() || 'Anytime / Regular dispatch';
+
+    const row = [
+      new Date(),
+      orderData.contactInfo || '',
+      orderData.address || '',
+      totalQty,
+      itemNameList.join(', '),
+      totalAmount,
+      orderData.paymentType || 'Cash',
+      paymentGiven,
+      change,
+      orderData.gcashReference || '',
+      deliveryTimeLabel,
+      (orderData.status && orderData.status.toLowerCase() !== 'pending')
+        ? orderData.status
+        : 'for delivery-pending'
+    ];
+
+    const writtenRow = appendToNextEmptyRow_(sheet, row);
+
+    const msg =
+      `💧 *ORDER RECEIVED - LUMINA CONSUMER*\n\n` +
+      `Thank you, ${orderData.contactInfo || 'Customer'}!\n\n` +
+      `📍 *Address:* ${orderData.address || 'N/A'}\n` +
+      `⏱️ *Delivery:* ${deliveryTimeLabel}\n\n` +
+      `📦 *Items:*\n${itemsDescription || 'None'}\n` +
+      `━━━━━━━━━━━━━━━━━━\n` +
+      `💰 *TOTAL / AMOUNT DUE: ₱${totalAmount.toFixed(2)}*\n` +
+      `💵 *Payment Given: ₱${paymentGiven.toFixed(2)}*\n` +
+      `🪙 *Change: ₱${change.toFixed(2)}*\n` +
+      `💳 *Payment Method: ${orderData.paymentType || 'Cash'}*\n` +
+      `📱 *GCash Reference: ${orderData.gcashReference || 'N/A'}*`;
+
+    sendTelegramMessage(
+      CONFIG.TELEGRAM.CONSUMER_BOT_TOKEN,
+      CONFIG.TELEGRAM.CHAT_ID,
+      msg,
+      true
+    );
+
+    const generatedOrderId = 'CNS-' + writtenRow;
+
+    return success(
+      { rowId: writtenRow, orderId: generatedOrderId },
+      'Consumer order saved.'
+    );
+  } catch (error) {
+    return failure(error);
+  }
+}
+
+function updateConsumerStatus(rowId, newStatus) {
+  const sheet = getSheet(CONFIG.SHEETS.CONSUMER);
+  const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].map(h => String(h).trim().toLowerCase());
+  const statusCol = headers.indexOf('status');
+
+  if (statusCol === -1) throw new Error('Column "Status" not found.');
+  if (!Number(rowId) || Number(rowId) < 2) throw new Error('Invalid row: ' + rowId);
+
+  sheet.getRange(Number(rowId), statusCol + 1).setValue(newStatus);
+  return success({ rowId, status: newStatus });
+}
+
+function getConsumerData() {
+  try {
+    const sheet = getSheet(CONFIG.SHEETS.CONSUMER);
+    if (!sheet) {
+      throw new Error('Consumer Data sheet not found.');
+    }
+
+    const lastRow = sheet.getLastRow();
+    const lastCol = sheet.getLastColumn();
+    if (lastRow < 1 || lastCol < 1) {
+      return { headers: [], rows: [] };
+    }
+
+    const data = sheet.getRange(1, 1, lastRow, lastCol).getValues();
+    const headers = data[0].map(h => String(h).trim());
+
+    if (lastRow < 2) {
+      return { headers: headers, rows: [] };
+    }
+
+    const rows = data.slice(1).map((row, index) => {
+      const record = { rowId: index + 2 };
+
+      headers.forEach((header, col) => {
+        const key = header.toLowerCase();
+        let value = row[col];
+
+        if (value instanceof Date) {
+          value = Utilities.formatDate(value, Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm:ss');
+        }
+        if (header) record[header] = value;
+        if (key) record[key] = value;
+      });
+
+      record.timestamp = record['time stamp'] || '';
+      record.contactInfo = record['contact info'] || '';
+      record.address = record['address'] || '';
+      record.itemQty = record['item qty'] ?? '';
+      record.item = record['item'] || '';
+      record.amountDue = record['amount due'] ?? '';
+      record.paymentType = record['payment type'] || '';
+      record.paymentGiven = record['payment given'] ?? '';
+      record.change = record['change'] ?? '';
+      record.gcashReference = record['gcash ref.#'] || '';
+      record.deliveryTime = record['delivery time'] || '';
+      record.status = record['status'] || '';
+
+      return record;
+    });
+
+    return { headers: headers, rows: rows };
+  } catch (error) {
+    console.error('getConsumerData failed:', error);
+    throw new Error('Unable to load consumer data: ' + error.message);
+  }
+}
+
+/* =====================================================
+6. RIDES MODULE
+===================================================== */
+function saveRideOrder(rideData) {
+  try {
+    const sheet = getSheet(CONFIG.SHEETS.RIDES);
+    const date = new Date().toLocaleString();
+    const status = "Pending";
+    const driver = "'+driver";
+
+    const passengers = Math.max(1, parseInt(rideData.passengers, 10) || 1);
+    const calculatedFare = passengers * 1.666666666666667;
+
+    appendToNextEmptyRow_(sheet, [
+      date,                                    // Col A: Date
+      rideData.contact || '',                  // Col B: Contact / Messenger
+      rideData.phase || '',                    // Col C: Phase
+      rideData.block || '',                    // Col D: Block
+      rideData.lot || '',                      // Col E: Lot
+      rideData.destination || '',              // Col F: Destination
+      passengers,                              // Col G: # of Passenger
+      calculatedFare,                          // Col H: Amount / passenger
+      rideData.pickupTime || 'waiting already',// Col I: Pickup Time
+      rideData.cargoNotes || '',               // Col J: Cargo Notes
+      driver,                                  // Col K: Driver
+      status                                   // Col L: Status
+    ]);
+
+    const pickupAddress = `Phase ${rideData.phase || '-'}, Block ${rideData.block || '-'}, Lot ${rideData.lot || '-'}`;
+    const rideMsg = `🚖 NEW RIDE REQUEST\n\n` +
+                    `Contact: ${rideData.contact || 'Not provided'}\n` +
+                    `Pickup: ${pickupAddress}\n` +
+                    `Destination: ${rideData.destination || 'Not provided'}\n` +
+                    `Passengers: ${passengers}\n` +
+                    `Est. Dispatch: ₱${calculatedFare} / pax\n` +
+                    `Time: ${rideData.pickupTime || 'waiting already'}\n` +
+                    `Cargo/Notes: ${rideData.cargoNotes || 'None'}`;
+
+    sendTelegramMessage(CONFIG.TELEGRAM.RIDES_BOT_TOKEN, CONFIG.TELEGRAM.CHAT_ID, rideMsg);
+
+    return {
+      success: true,
+      orderRef: "RIDE-" + Math.floor(1000 + Math.random() * 9000),
+      fare: calculatedFare
+    };
+  } catch (error) {
+    return { success: false, message: error.message };
+  }
+}
+
+function getDispatchData() {
+  const sheet = getSheet(CONFIG.SHEETS.RIDES);
+  const data = sheet.getDataRange().getValues();
+  data.shift();
+
+  return data.map(row => ({
+    date: row[0],
+    contact: row[1],
+    phase: row[2],
+    block: row[3],
+    lot: row[4],
+    destination: row[5],
+    passengers: row[6],
+    fare: row[7],
+    pickupTime: row[8],
+    cargoNotes: row[9],
+    driver: row[10],
+    status: row[11]
+  }));
+}
+
+function getActiveRides() {
+  const sheet = getSheet(CONFIG.SHEETS.RIDES);
+  const data = sheet.getDataRange().getDisplayValues();
+  if (data.length <= 1) return [];
+  data.shift();
+
+  return data.map((row, index) => {
+    const fare = parseFloat(row[7]) || 0;
+    let locationStr = "N/A";
+    if (row[2] || row[3] || row[4]) {
+      locationStr = `Ph ${row[2] || '-'}, Blk ${row[3] || '-'}, Lot ${row[4] || '-'}`;
+    }
+
+    return {
+      rowId: index + 2,
+      date: row[0] || "",
+      passenger: row[1] || "N/A",
+      location: locationStr,
+      destination: row[5] || "",
+      pax: row[6] || "1",
+      pickup: row[8] || "N/A",
+      fare: fare.toFixed(2),
+      driver: row[10] || "",
+      status: row[11] || "Pending"
+    };
+  });
+}
+
+function updateRideDetails(rowId, driverName, status) {
+  const sheet = getSheet(CONFIG.SHEETS.RIDES);
+  const row = Number(rowId);
+
+  if (!Number.isInteger(row) || row < 2 || row > sheet.getLastRow()) {
+    throw new Error("Invalid ride row: " + rowId);
+  }
+
+  sheet.getRange(row, 11).setValue(driverName);
+  sheet.getRange(row, 12).setValue(status);
+  SpreadsheetApp.flush();
+
+  return success({ rowId: row, driver: driverName, status: status }, "Ride details updated.");
+}
+
+function getDriversList() {
+  const sheet = getSpreadsheet().getSheetByName("Drivers");
+  if (!sheet) return [];
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return [];
+
+  return sheet.getRange(2, 1, lastRow - 1, 1).getValues().flat().filter(name => String(name).trim() !== "");
+}
+
+/* =====================================================
+7. WATER BUSINESS DASHBOARD
+===================================================== */
+function getWaterChartData() {
+  try {
+    const sheet = getSheet(CONFIG.SHEETS.WATER);
+    const lastRow = sheet.getLastRow();
+
+    if (lastRow < 2) {
+      return { success: true, rows: [], timeZone: Session.getScriptTimeZone() };
+    }
+
+    const data = sheet.getRange(2, 1, lastRow - 1, 15).getValues();
+
+    const rows = data.map((row, index) => {
+      const timestamp = row[0];
+      const address = String(row[2] || '').trim();
+      const normalizedAddress = String(row[13] || normalizeAddress(address) || ('row-' + (index + 2))).trim();
+      const status = String(row[12] || '').trim().toLowerCase();
+
+      return {
+        rowId: index + 2,
+        date: timestamp instanceof Date ? Utilities.formatDate(timestamp, Session.getScriptTimeZone(), 'yyyy-MM-dd') : '',
+        timestamp: timestamp instanceof Date ? timestamp.toISOString() : '',
+        contact: String(row[1] || ''),
+        address: address,
+        normalizedAddress: normalizedAddress,
+        uniqueId: String(row[14] || normalizedAddress),
+        refill: Number(row[3]) || 0,
+        bottles: Number(row[4]) || 0,
+        quantity: (Number(row[3]) || 0) + (Number(row[4]) || 0),
+        amount: Number(row[5]) || 0,
+        paymentType: String(row[6] || ''),
+        status: status,
+        cancelled: status === 'cancelled'
+      };
+    }).filter(row => row.date);
+
+    return {
+      success: true,
+      rows: rows,
+      timeZone: Session.getScriptTimeZone(),
+      updatedAt: new Date().toISOString()
+    };
+  } catch (error) {
+    return { success: false, message: error.message };
+  }
+}
+
+/* =====================================================
+8. INQUIRY SERVICES (PASABAY BAYAD, PRINTING, SCHOOL POOLING)
+===================================================== */
+function saveWaterBillOrder(requestData) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(10000);
+
+    if (!requestData || !requestData.contact) {
+      return { success: false, message: 'Missing required contact information.' };
+    }
+
+    const inquirySheet = getSheet(CONFIG.SHEETS.INQUIRY);
+    const now = new Date();
+    const tz = 'Asia/Manila';
+    const dateCode = Utilities.formatDate(now, tz, 'MMdd');
+    const randCode = Math.floor(1000 + Math.random() * 9000);
+    const orderRef = 'SB-' + dateCode + '-' + randCode;
+
+    const amountDue = parseFloat(requestData.amountDue) || 0;
+    const serviceFee = 50;
+    const totalAmountDue = parseFloat(requestData.totalAmountDue) || (amountDue + serviceFee);
+    const cashOnHand = requestData.cashOnHand !== '' && requestData.cashOnHand != null ? parseFloat(requestData.cashOnHand) : '';
+    const changeNeeded = requestData.changeNeeded !== '' && requestData.changeNeeded != null ? parseFloat(requestData.changeNeeded) : '';
+    const gcashRef = requestData.gcashRef || '';
+
+    const fmt = (num) => '₱' + Number(num || 0).toLocaleString('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const addressStr = `Phase ${requestData.phase || '-'}, Block ${requestData.block || '-'}, Lot ${requestData.lot || '-'}`;
+    const contactWithAddr = `${requestData.contact} (${addressStr})`;
+    const inquiryType = `Pasabay Bayad Water Bill (${orderRef})`;
+
+    let paymentSummary = `Payment: ${requestData.paymentOption || 'Exact Amount'}`;
+    if (requestData.paymentOption === 'Need Change') {
+      paymentSummary += ` | Cash on Hand: ${fmt(cashOnHand)} | Bring Change: ${fmt(changeNeeded)}`;
+    } else if (requestData.paymentOption === 'GCash') {
+      paymentSummary += ` | GCash Ref: ${gcashRef || 'N/A'}`;
+    }
+
+    const detailsSummary =
+      `Due Date: ${requestData.dueDate || 'N/A'} | Bill: ${fmt(amountDue)} | Total (+₱50 fee): ${fmt(totalAmountDue)} | ${paymentSummary}`;
+
+    // Matches 5-column Inquiry sheet: [Timestamp, Name, Contact, Inquiry Type, Message]
+    appendToNextEmptyRow_(inquirySheet, [
+      now,
+      requestData.contact,
+      contactWithAddr,
+      inquiryType,
+      detailsSummary
+    ]);
+
+    let tgPaymentDetails = `💳 Payment: ${requestData.paymentOption || 'Exact Amount'}`;
+    if (requestData.paymentOption === 'Need Change') {
+      tgPaymentDetails += `\n💵 Cash on Hand: ${fmt(cashOnHand)}\n🪙 Bring Change: ${fmt(changeNeeded)}`;
+    } else if (requestData.paymentOption === 'GCash') {
+      tgPaymentDetails += `\n📱 GCash Ref: ${gcashRef || 'N/A'}`;
+    }
+
+    const message =
+      `🧾 NEW PASABAY BAYAD WATER BILL INQUIRY\n\n` +
+      `🆔 Ref: ${orderRef}\n` +
+      `👤 Contact: ${requestData.contact}\n` +
+      `📍 Address: ${addressStr}\n` +
+      `📅 Due Date: ${requestData.dueDate || 'N/A'}\n` +
+      `💧 Bill Amount: ${fmt(amountDue)}\n` +
+      `💰 Total Due (+₱50 fee): ${fmt(totalAmountDue)}\n` +
+      tgPaymentDetails;
+
+    sendTelegramMessage(CONFIG.TELEGRAM.INQUIRY_BOT_TOKEN, CONFIG.TELEGRAM.CHAT_ID, message);
+
+    return { success: true, orderRef: orderRef };
+  } catch (err) {
+    return {
+      success: false,
+      message: err && err.message ? err.message : 'Failed to save Pasabay Bayad request.'
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function saveSchoolPoolingRequest(poolData) {
+  try {
+    if (!poolData || !poolData.contact) {
+      return { success: false, message: 'Missing required contact information.' };
+    }
+
+    const sheet = getSheet(CONFIG.SHEETS.INQUIRY);
+    const refCode = 'SCH-' + Math.floor(1000 + Math.random() * 9000);
+    const addressStr = `Phase ${poolData.phase || '-'}, Block ${poolData.block || '-'}, Lot ${poolData.lot || '-'}`;
+    const contactWithAddr = `${poolData.contact} (${addressStr})`;
+    const inquiryType = `School Pooling (${refCode})`;
+    const detailsSummary =
+      `School: ${poolData.school || 'Not specified'} | Seats: ${poolData.seats || '1'} | Time: ${poolData.pickupTime || 'ASAP'}`;
+
+    appendToNextEmptyRow_(sheet, [
+      new Date(),
+      poolData.contact,
+      contactWithAddr,
+      inquiryType,
+      detailsSummary
+    ]);
+
+    const telegramMsg =
+      `🎒 NEW SCHOOL POOLING INQUIRY\n\n` +
+      `🆔 Ref: ${refCode}\n` +
+      `👤 Contact: ${poolData.contact}\n` +
+      `📍 Pickup: ${addressStr}\n` +
+      `🏫 School: ${poolData.school || 'Not specified'}\n` +
+      `💺 Seats: ${poolData.seats || '1'}\n` +
+      `⏰ Time: ${poolData.pickupTime || 'ASAP'}`;
+
+    sendTelegramMessage(CONFIG.TELEGRAM.INQUIRY_BOT_TOKEN, CONFIG.TELEGRAM.CHAT_ID, telegramMsg);
+
+    return { success: true, orderRef: refCode };
+  } catch (err) {
+    return {
+      success: false,
+      message: err && err.message ? err.message : 'Failed to save School Pooling request.'
+    };
+  }
+}
+
+function savePrintingRequest(printData) {
+  try {
+    const sheet = getSheet(CONFIG.SHEETS.INQUIRY);
+    const contact = String(printData.contact || '').trim();
+    const contactWithAddr = `${contact} (${printData.address || ''})`;
+    const type = `Print & Graphics - ${printData.packageType || 'Standard'}`;
+    const message = `Specs: ${printData.details || ''} | Preferred Time: ${printData.preferredTime || 'ASAP'}`;
+
+    const writtenRow = appendToNextEmptyRow_(sheet, [
+      new Date(),
+      contact,
+      contactWithAddr,
+      type,
+      message
+    ]);
+
+    const telegramMsg =
+      "🖨️ NEW PRINTING REQUEST\n\n" +
+      "👤 Contact: " + contactWithAddr + "\n" +
+      "📌 Package: " + (printData.packageType || 'Standard') + "\n" +
+      "⏰ Time: " + (printData.preferredTime || 'ASAP') + "\n\n" +
+      "📝 Specs:\n" + (printData.details || '');
+
+    sendTelegramMessage(CONFIG.TELEGRAM.INQUIRY_BOT_TOKEN, CONFIG.TELEGRAM.CHAT_ID, telegramMsg);
+
+    return { success: true, orderRef: "PRT-" + writtenRow };
+  } catch (err) {
+    return { success: false, message: err.message };
+  }
+}
